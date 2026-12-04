@@ -70,24 +70,65 @@ def my_messages(
 ):
     """Every message you sent or received (oldest first), optionally for one listing."""
     filters = [or_(Message.sender_id == user.id, Message.recipient_id == user.id)]
+    base_stmt = (
+        select(
+            Message.id,
+            Message.listing_id,
+            Listing.title.label("listing_title"),
+            Message.sender_id,
+            Message.recipient_id,
+            Message.body,
+            Message.created_at,
+        )
+        .outerjoin(Listing, Listing.id == Message.listing_id)
+    )
+
     if listing_id:
         filters.append(Message.listing_id == listing_id)
         s_db = db.for_id(listing_id)
-        rows = list(s_db.scalars(select(Message).where(*filters).order_by(Message.created_at.desc()).limit(limit)))
+        rows = [
+            dict(r._mapping)
+            for r in s_db.execute(
+                base_stmt.where(*filters).order_by(Message.created_at.desc()).limit(limit)
+            ).all()
+        ]
     else:
         router = get_router()
-        res = router.scatter(
-            lambda s_db, sid: list(s_db.scalars(select(Message).where(*filters).order_by(Message.created_at.desc()).limit(limit)))
-        )
-        rows = merge_page(res.values(), key=lambda m: _sort_ts(m.created_at), limit=limit, offset=0, reverse=True)
 
-    user_ids = {m.sender_id for m in rows} | {m.recipient_id for m in rows}
-    users = get_router().load_by_ids(User, user_ids)
+        def _fetch(s_db, _sid):
+            return [
+                dict(r._mapping)
+                for r in s_db.execute(
+                    base_stmt.where(*filters).order_by(Message.created_at.desc()).limit(limit)
+                ).all()
+            ]
+
+        res = router.scatter(_fetch)
+        if res.failed:
+            failed_sids = list(res.failed.keys())
+            retry_res = router.scatter(_fetch, failed_sids)
+            for sid, r in retry_res.ok.items():
+                res.ok[sid] = r
+                res.failed.pop(sid, None)
+        rows = merge_page(res.values(), key=lambda m: _sort_ts(m["created_at"]), limit=limit, offset=0, reverse=True)
+
+    user_ids = {m["sender_id"] for m in rows} | {m["recipient_id"] for m in rows}
+    users = get_router().load_by_ids(User, user_ids) if user_ids else {}
     if user.id in user_ids:
         users[user.id] = user
 
     out = [
-        message_out(m, sender=users.get(m.sender_id), recipient=users.get(m.recipient_id))
+        MessageOut(
+            id=m["id"],
+            listing_id=m["listing_id"],
+            listing_title=m["listing_title"] or "",
+            sender_id=m["sender_id"],
+            sender_name=users[m["sender_id"]].display_name if m["sender_id"] in users else "",
+            recipient_id=m["recipient_id"],
+            recipient_name=users[m["recipient_id"]].display_name if m["recipient_id"] in users else "",
+            body=m["body"],
+            created_at=_to_utc_dt(m["created_at"]),
+        )
         for m in reversed(rows)
     ]
 
@@ -120,7 +161,7 @@ def my_messages(
     except Exception:
         pass
 
-    return sorted(out, key=lambda x: _sort_ts(x.created_at))
+    return sorted(out, key=lambda x: (_sort_ts(x.created_at), str(x.id)))
 
 
 @messages_router.post("", response_model=MessageOut, status_code=201)

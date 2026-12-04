@@ -24,7 +24,7 @@ import {
   getStableMessageKey,
   isOptimisticId,
   mergeServerMessages,
-  registerClientKey,
+  upsertMessage,
   useChatSocket,
   useUnreadChats,
 } from "@/hooks/use-chat-socket";
@@ -173,6 +173,7 @@ function ChatsPage() {
     startTyping,
     stopTyping,
     markRead,
+    seedSeenWatermark,
   } = useChatSocket(activeListingState, activeWithState);
 
   // Global unread counters across all threads
@@ -180,8 +181,8 @@ function ChatsPage() {
 
   const { data: rawMsgs = [], isLoading } = useQuery({
     queryKey: ["messages"],
-    refetchInterval: isConnected ? 20000 : 2500,
-    refetchOnWindowFocus: true,
+    refetchInterval: isConnected ? 30000 : 3000,
+    refetchOnWindowFocus: !isConnected,
     queryFn: async () => {
       const serverMsgs = await api<ApiMessage[]>("/messages").catch(() => null);
       const prev = qc.getQueryData<ApiMessage[]>(["messages"]);
@@ -189,6 +190,35 @@ function ChatsPage() {
       return mergeServerMessages(prev, serverMsgs);
     },
   });
+
+  // Direct single-shard hydration for the open thread (never suffers 6-shard scatter glitches, also seeds ✓✓ read watermark)
+  useEffect(() => {
+    if (!search.listing || !search.with || !user?.id) return;
+    let cancelled = false;
+    const listingId = search.listing;
+    const peerId = search.with;
+    api<{
+      items: ApiMessage[];
+      peer_last_read_at?: string | null;
+    }>("/chat/history", {
+      query: { listing_id: listingId, peer_id: peerId, limit: 100 },
+    })
+      .then((hist) => {
+        if (cancelled || !hist) return;
+        if (Array.isArray(hist.items) && hist.items.length > 0) {
+          qc.setQueryData<ApiMessage[]>(["messages"], (prev) =>
+            mergeServerMessages(prev, hist.items),
+          );
+        }
+        if (hist.peer_last_read_at) {
+          seedSeenWatermark(listingId, peerId, hist.peer_last_read_at);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [search.listing, search.with, user?.id, qc, seedSeenWatermark]);
 
   const msgs = useMemo(() => {
     return Array.isArray(rawMsgs)
@@ -757,16 +787,7 @@ function Thread({
       method: "POST",
       body: { listing_id: listing, recipient_id: other, body },
     });
-    registerClientKey(res.id, clientId);
-    qc.setQueryData<ApiMessage[]>(["messages"], (old = []) => {
-      const idx = old.findIndex((m) => m.id === clientId || m.id === res.id);
-      if (idx !== -1) {
-        const copy = [...old];
-        copy[idx] = res;
-        return copy;
-      }
-      return [...old, res];
-    });
+    qc.setQueryData<ApiMessage[]>(["messages"], (old) => upsertMessage(old, res, clientId));
   };
 
   const send = async () => {
@@ -794,7 +815,7 @@ function Thread({
 
     isScrolledUpRef.current = false;
     setShowScrollDown(false);
-    qc.setQueryData<ApiMessage[]>(["messages"], (old = []) => [...old, optimisticMsg]);
+    qc.setQueryData<ApiMessage[]>(["messages"], (old) => upsertMessage(old, optimisticMsg));
     requestAnimationFrame(() => scrollToBottom(true));
 
     // 3. Send via WebSocket (with silent half-open fallback) or REST API
@@ -803,21 +824,18 @@ function Thread({
       if (!sentViaWs) {
         await sendViaRestFallback(clientId, body);
       } else {
-        // Safety net: if WS frame wasn't acked within 8s (e.g. half-open mobile socket), retry over REST
+        // Safety net: if WS frame wasn't acked within 10s (e.g. half-open mobile socket), retry over REST
         setTimeout(() => {
           const current = qc.getQueryData<ApiMessage[]>(["messages"]) ?? [];
           if (current.some((m) => m.id === clientId)) {
             sendViaRestFallback(clientId, body).catch(() => {
-              qc.setQueryData<ApiMessage[]>(["messages"], (old = []) =>
-                old.filter((m) => m.id !== clientId),
-              );
-              toast.error("Message failed to deliver. Please retry.");
+              toast.error("Slow connection — still syncing your message…");
             });
           }
-        }, 8000);
+        }, 10000);
       }
     } catch (err) {
-      // Revert optimistic message if network failed
+      // Revert optimistic message only on explicit immediate send rejection
       qc.setQueryData<ApiMessage[]>(["messages"], (old = []) =>
         old.filter((m) => m.id !== clientId),
       );

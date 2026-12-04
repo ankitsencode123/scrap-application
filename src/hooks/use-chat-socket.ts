@@ -45,9 +45,100 @@ export function isOptimisticId(id: string): boolean {
   return id.startsWith("c-");
 }
 
+function messageTimestamp(m: ApiMessage): number {
+  const t = new Date(m.created_at).getTime();
+  return Number.isFinite(t) ? t : 0;
+}
+
+function sortMessages(list: ApiMessage[]): ApiMessage[] {
+  return [...list].sort((a, b) => {
+    const diff = messageTimestamp(a) - messageTimestamp(b);
+    if (diff !== 0) return diff;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+function matchesOptimistic(opt: ApiMessage, confirmed: ApiMessage): boolean {
+  return (
+    opt.listing_id === confirmed.listing_id &&
+    opt.sender_id === confirmed.sender_id &&
+    opt.recipient_id === confirmed.recipient_id &&
+    opt.body === confirmed.body &&
+    Math.abs(messageTimestamp(confirmed) - messageTimestamp(opt)) < 90_000
+  );
+}
+
 /**
- * Merges a server GET /messages snapshot with existing local cache so in-flight
- * optimistic ("c-...") messages are NEVER wiped out while waiting for ack/commit.
+ * Single unified upsert for WebSocket message.new, message.ack, and REST send responses.
+ * Reconciles optimistic ("c-...") entries in-place without duplicates or React key flicker.
+ */
+export function upsertMessage(
+  prev: ApiMessage[] | undefined,
+  incoming: ApiMessage,
+  clientId?: string,
+): ApiMessage[] {
+  const base = Array.isArray(prev) ? prev : [];
+  if (!incoming || !incoming.id) return base;
+
+  const isIncomingOpt = isOptimisticId(incoming.id);
+  if (clientId && !isIncomingOpt) {
+    registerClientKey(incoming.id, clientId);
+  }
+
+  let matchedOptId: string | null = null;
+  let replaced = false;
+  const next: ApiMessage[] = [];
+
+  for (const m of base) {
+    if (!m || !m.id) continue;
+
+    // Exact ID match (already present)
+    if (m.id === incoming.id) {
+      if (!replaced) {
+        next.push(incoming);
+        replaced = true;
+      }
+      continue;
+    }
+
+    // Explicit clientId match
+    if (clientId && m.id === clientId) {
+      matchedOptId = m.id;
+      if (!replaced) {
+        next.push(incoming);
+        replaced = true;
+      }
+      continue;
+    }
+
+    // Fuzzy match against a pending optimistic bubble (e.g. REST announce_http_message arriving via message.new)
+    if (!isIncomingOpt && isOptimisticId(m.id) && matchesOptimistic(m, incoming)) {
+      matchedOptId = m.id;
+      if (!replaced) {
+        next.push(incoming);
+        replaced = true;
+      }
+      continue;
+    }
+
+    next.push(m);
+  }
+
+  if (matchedOptId && !isIncomingOpt) {
+    registerClientKey(incoming.id, matchedOptId);
+  }
+
+  if (!replaced) {
+    next.push(incoming);
+  }
+
+  return sortMessages(next);
+}
+
+/**
+ * Monotonic union of local cache + server snapshot.
+ * Messages are append-only, so a stale in-flight GET /messages poll or partial shard hiccup
+ * can NEVER erase confirmed or pending optimistic messages from either sender or receiver.
  */
 export function mergeServerMessages(
   prev: ApiMessage[] | undefined,
@@ -56,38 +147,42 @@ export function mergeServerMessages(
   const safeServer = Array.isArray(serverMsgs)
     ? serverMsgs.filter((m): m is ApiMessage => Boolean(m && typeof m === "object" && m.id))
     : [];
-  if (!prev || prev.length === 0) return safeServer;
+  const safePrev = Array.isArray(prev)
+    ? prev.filter((m): m is ApiMessage => Boolean(m && typeof m === "object" && m.id))
+    : [];
 
-  const pendingOptimistic = prev.filter((m) => m && isOptimisticId(m.id));
-  if (pendingOptimistic.length === 0) return safeServer;
+  if (safePrev.length === 0) return sortMessages(safeServer);
 
-  const merged = [...safeServer];
-  for (const opt of pendingOptimistic) {
-    const optTs = new Date(opt.created_at).getTime();
-    const alreadyOnServer = safeServer.some(
-      (s) =>
-        s.listing_id === opt.listing_id &&
-        s.sender_id === opt.sender_id &&
-        s.recipient_id === opt.recipient_id &&
-        s.body === opt.body &&
-        Math.abs(new Date(s.created_at).getTime() - optTs) < 60_000,
-    );
-    if (alreadyOnServer) {
-      const match = safeServer.find(
-        (s) =>
-          s.listing_id === opt.listing_id &&
-          s.sender_id === opt.sender_id &&
-          s.recipient_id === opt.recipient_id &&
-          s.body === opt.body &&
-          Math.abs(new Date(s.created_at).getTime() - optTs) < 60_000,
-      );
-      if (match) registerClientKey(match.id, opt.id);
-    } else if (Date.now() - optTs < 120_000) {
-      merged.push(opt);
+  // 1. Union all confirmed messages by ID (server values enrich/update existing entries)
+  const confirmedById = new Map<string, ApiMessage>();
+  const pendingOptimistic: ApiMessage[] = [];
+
+  for (const m of safePrev) {
+    if (isOptimisticId(m.id)) {
+      pendingOptimistic.push(m);
+    } else {
+      confirmedById.set(m.id, m);
     }
   }
 
-  return merged.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+  for (const s of safeServer) {
+    confirmedById.set(s.id, s);
+  }
+
+  const confirmedList = Array.from(confirmedById.values());
+
+  // 2. Reconcile any still-pending optimistic bubbles against the confirmed union
+  const remainingOptimistic: ApiMessage[] = [];
+  for (const opt of pendingOptimistic) {
+    const match = confirmedList.find((c) => matchesOptimistic(opt, c));
+    if (match) {
+      registerClientKey(match.id, opt.id);
+    } else if (Date.now() - messageTimestamp(opt) < 180_000) {
+      remainingOptimistic.push(opt);
+    }
+  }
+
+  return sortMessages([...confirmedList, ...remainingOptimistic]);
 }
 
 /** Global hook for application-wide unread counts across all active chats */
@@ -120,6 +215,7 @@ type ChatSocketApi = {
   markRead: (listingId: string, peerId: string) => void;
   watchPresence: (userIds: string[]) => void;
   setActiveThread: (listingId?: string, peerId?: string) => void;
+  seedSeenWatermark: (listingId: string, peerId: string, readAt: string) => void;
 };
 
 const ChatSocketContext = createContext<ChatSocketApi | null>(null);
@@ -128,6 +224,7 @@ function useChatSocketInternal(initialListing?: string, initialWith?: string): C
   const { user } = useAuth();
   const qc = useQueryClient();
   const wsRef = useRef<WebSocket | null>(null);
+  const lastUserIdRef = useRef<string | undefined>(user?.id);
   const [isConnected, setIsConnected] = useState(false);
   const [activeThread, setActiveThreadState] = useState<{
     listing?: string | undefined;
@@ -153,6 +250,26 @@ function useChatSocketInternal(initialListing?: string, initialWith?: string): C
         : { listing: listingId, with: peerId },
     );
   }, []);
+
+  const seedSeenWatermark = useCallback((listingId: string, peerId: string, readAt: string) => {
+    if (!listingId || !peerId || !readAt) return;
+    const key = `${listingId}|${peerId}`;
+    setLastSeenWatermarks((prev) => {
+      const existing = prev[key];
+      if (existing && new Date(existing).getTime() >= new Date(readAt).getTime()) return prev;
+      return { ...prev, [key]: readAt };
+    });
+  }, []);
+
+  // Reset monotonic message cache if user logs out or switches accounts on same device
+  useEffect(() => {
+    if (lastUserIdRef.current && lastUserIdRef.current !== user?.id) {
+      qc.removeQueries({ queryKey: ["messages"] });
+      stableKeyByServerId.clear();
+      setLastSeenWatermarks({});
+    }
+    lastUserIdRef.current = user?.id;
+  }, [user?.id, qc]);
 
   const pingTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const pongWatchdog = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -360,11 +477,8 @@ function useChatSocketInternal(initialListing?: string, initialWith?: string): C
             case "message.new": {
               const newMsg = data.message as ApiMessage;
               if (newMsg && newMsg.id) {
-                // Single cache update (no redundant double re-render)
-                qc.setQueryData<ApiMessage[]>(["messages"], (old = []) => {
-                  if (old.some((m) => m.id === newMsg.id)) return old;
-                  return [...old, newMsg];
-                });
+                // Single unified upsert (dedupes + reconciles optimistic bubbles cleanly)
+                qc.setQueryData<ApiMessage[]>(["messages"], (old) => upsertMessage(old, newMsg));
 
                 const isFromOther = newMsg.sender_id !== user.id;
                 const isCurrentActive =
@@ -431,20 +545,9 @@ function useChatSocketInternal(initialListing?: string, initialWith?: string): C
               const ackMsg = data.message as ApiMessage;
               const clientId = data.client_id as string | undefined;
               if (ackMsg && ackMsg.id) {
-                if (clientId) {
-                  registerClientKey(ackMsg.id, clientId);
-                }
-                qc.setQueryData<ApiMessage[]>(["messages"], (old = []) => {
-                  const idx = old.findIndex(
-                    (m) => (clientId && m.id === clientId) || m.id === ackMsg.id,
-                  );
-                  if (idx !== -1) {
-                    const copy = [...old];
-                    copy[idx] = ackMsg;
-                    return copy;
-                  }
-                  return [...old, ackMsg];
-                });
+                qc.setQueryData<ApiMessage[]>(["messages"], (old) =>
+                  upsertMessage(old, ackMsg, clientId),
+                );
               }
               break;
             }
@@ -619,6 +722,7 @@ function useChatSocketInternal(initialListing?: string, initialWith?: string): C
     markRead,
     watchPresence,
     setActiveThread,
+    seedSeenWatermark,
   };
 }
 
