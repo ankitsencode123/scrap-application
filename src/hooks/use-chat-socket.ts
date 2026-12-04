@@ -1,11 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  createContext,
+  createElement,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
   api,
   getTokens,
+  getWsChatUrl,
   refreshTokens,
-  WS_CHAT_URL,
   type ApiMessage,
   type UnreadOut,
 } from "@/lib/api";
@@ -93,11 +102,37 @@ export function useUnreadChats() {
   });
 }
 
-export function useChatSocket(activeListing?: string, activeWith?: string) {
+type ChatSocketApi = {
+  isConnected: boolean;
+  typingState: TypingState;
+  presenceState: PresenceState;
+  arrivedMsgIds: Set<string>;
+  arrivedThreadKeys: Set<string>;
+  lastSeenWatermarks: SeenWatermarks;
+  sendChatMessage: (
+    listingId: string,
+    recipientId: string,
+    body: string,
+    clientId: string,
+  ) => boolean;
+  startTyping: (listingId: string, recipientId: string) => void;
+  stopTyping: (listingId: string, recipientId: string) => void;
+  markRead: (listingId: string, peerId: string) => void;
+  watchPresence: (userIds: string[]) => void;
+  setActiveThread: (listingId?: string, peerId?: string) => void;
+};
+
+const ChatSocketContext = createContext<ChatSocketApi | null>(null);
+
+function useChatSocketInternal(initialListing?: string, initialWith?: string): ChatSocketApi {
   const { user } = useAuth();
   const qc = useQueryClient();
   const wsRef = useRef<WebSocket | null>(null);
   const [isConnected, setIsConnected] = useState(false);
+  const [activeThread, setActiveThreadState] = useState<{
+    listing?: string | undefined;
+    with?: string | undefined;
+  }>({ listing: initialListing, with: initialWith });
   const [typingState, setTypingState] = useState<TypingState>({});
   const [presenceState, setPresenceState] = useState<PresenceState>({});
   const [lastSeenWatermarks, setLastSeenWatermarks] = useState<SeenWatermarks>({});
@@ -106,12 +141,21 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
   const [arrivedMsgIds, setArrivedMsgIds] = useState<Set<string>>(new Set());
   const [arrivedThreadKeys, setArrivedThreadKeys] = useState<Set<string>>(new Set());
 
-  const activeListingRef = useRef(activeListing);
-  activeListingRef.current = activeListing;
-  const activeWithRef = useRef(activeWith);
-  activeWithRef.current = activeWith;
+  const activeListingRef = useRef(activeThread.listing);
+  activeListingRef.current = activeThread.listing;
+  const activeWithRef = useRef(activeThread.with);
+  activeWithRef.current = activeThread.with;
+
+  const setActiveThread = useCallback((listingId?: string, peerId?: string) => {
+    setActiveThreadState((prev) =>
+      prev.listing === listingId && prev.with === peerId
+        ? prev
+        : { listing: listingId, with: peerId },
+    );
+  }, []);
 
   const pingTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pongWatchdog = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastMarkedRead = useRef<Record<string, number>>({});
   const hasConnectedOnce = useRef(false);
@@ -239,11 +283,30 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
     let isDestroyed = false;
     let reconnectAttempt = 0;
 
+    const sendPingWithWatchdog = (ws: WebSocket) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+      if (pongWatchdog.current) clearTimeout(pongWatchdog.current);
+      pongWatchdog.current = setTimeout(() => {
+        // No pong within 5s -> zombie mobile socket; force reconnect
+        if (wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        }
+      }, 5000);
+    };
+
     const connect = () => {
       const token = getTokens()?.access;
       if (!token || isDestroyed) return;
+      if (
+        wsRef.current &&
+        (wsRef.current.readyState === WebSocket.OPEN ||
+          wsRef.current.readyState === WebSocket.CONNECTING)
+      ) {
+        return;
+      }
 
-      const wsUrl = `${WS_CHAT_URL}?token=${encodeURIComponent(token)}`;
+      const wsUrl = `${getWsChatUrl()}?token=${encodeURIComponent(token)}`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
@@ -252,12 +315,10 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
           ws.close();
           return;
         }
-        // Start heartbeat ping every 25 seconds
+        // Start heartbeat ping every 25 seconds with pong liveness watchdog
         if (pingTimer.current) clearInterval(pingTimer.current);
         pingTimer.current = setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
-          }
+          sendPingWithWatchdog(ws);
         }, 25000);
       };
 
@@ -267,6 +328,13 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
           if (!data || typeof data !== "object") return;
 
           switch (data.type) {
+            case "pong": {
+              if (pongWatchdog.current) {
+                clearTimeout(pongWatchdog.current);
+                pongWatchdog.current = null;
+              }
+              break;
+            }
             case "ready": {
               reconnectAttempt = 0;
               isReadyRef.current = true;
@@ -460,6 +528,10 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
         isReadyRef.current = false;
         setIsConnected(false);
         if (pingTimer.current) clearInterval(pingTimer.current);
+        if (pongWatchdog.current) {
+          clearTimeout(pongWatchdog.current);
+          pongWatchdog.current = null;
+        }
         if (isDestroyed) return;
 
         // If access token expired (4401), refresh token before reconnecting
@@ -485,12 +557,36 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
 
     connect();
 
+    // Wake immediately when mobile browser/PWA returns to foreground or network recovers
+    const onWake = () => {
+      if (isDestroyed) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
+        reconnectAttempt = 0;
+        connect();
+      } else if (ws.readyState === WebSocket.OPEN) {
+        sendPingWithWatchdog(ws);
+      }
+    };
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", onWake);
+      document.addEventListener("visibilitychange", onWake);
+    }
+
     const activeTypingTimers = typingTimers.current;
 
     return () => {
       isDestroyed = true;
       isReadyRef.current = false;
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", onWake);
+        document.removeEventListener("visibilitychange", onWake);
+      }
       if (pingTimer.current) clearInterval(pingTimer.current);
+      if (pongWatchdog.current) clearTimeout(pongWatchdog.current);
       if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
       Object.values(activeTypingTimers).forEach(clearTimeout);
       if (wsRef.current) {
@@ -502,13 +598,13 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
 
   // When active conversation changes, watch presence & mark read
   useEffect(() => {
-    if (activeWith && isConnected) {
-      watchPresence([activeWith]);
-      if (activeListing) {
-        markRead(activeListing, activeWith);
+    if (activeThread.with && isConnected) {
+      watchPresence([activeThread.with]);
+      if (activeThread.listing) {
+        markRead(activeThread.listing, activeThread.with);
       }
     }
-  }, [activeListing, activeWith, isConnected, watchPresence, markRead]);
+  }, [activeThread.listing, activeThread.with, isConnected, watchPresence, markRead]);
 
   return {
     isConnected,
@@ -522,5 +618,28 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
     stopTyping,
     markRead,
     watchPresence,
+    setActiveThread,
   };
+}
+
+/** Keeps ONE persistent WebSocket connection open across all authenticated pages. */
+export function ChatSocketProvider({ children }: { children: ReactNode }) {
+  const apiValue = useChatSocketInternal();
+  return createElement(ChatSocketContext.Provider, { value: apiValue }, children);
+}
+
+export function useChatSocket(activeListing?: string, activeWith?: string) {
+  const ctx = useContext(ChatSocketContext);
+  useEffect(() => {
+    if (!ctx) return;
+    ctx.setActiveThread(activeListing, activeWith);
+    return () => {
+      ctx.setActiveThread(undefined, undefined);
+    };
+  }, [ctx, activeListing, activeWith]);
+
+  if (!ctx) {
+    throw new Error("useChatSocket must be used inside ChatSocketProvider");
+  }
+  return ctx;
 }

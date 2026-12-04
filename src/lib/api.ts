@@ -4,7 +4,33 @@
 const RAW_URL =
   (import.meta.env["VITE_API_URL"] as string | undefined) ?? "http://localhost:8000/api/v1";
 export const API_URL = RAW_URL.replace(/\/+$/, "");
-export const WS_CHAT_URL = API_URL.replace(/^http/, "ws") + "/chat/ws";
+
+/** Resolves the WebSocket chat endpoint, always upgrading to wss:// on HTTPS / production hosts. */
+export function getWsChatUrl(): string {
+  let base = API_URL;
+  if (typeof window !== "undefined") {
+    const isRemote =
+      Boolean(window.location.hostname) &&
+      !window.location.hostname.includes("localhost") &&
+      !window.location.hostname.includes("127.0.0.1");
+
+    if (isRemote && (!base || base.includes("localhost") || base.includes("127.0.0.1"))) {
+      base = "https://scrap-application.onrender.com/api/v1";
+    } else if (base.startsWith("/")) {
+      base = `${window.location.origin}${base}`;
+    }
+
+    if (window.location.protocol === "https:" && base.startsWith("http://")) {
+      base = base.replace(/^http:\/\//, "https://");
+    }
+  }
+  if (base.startsWith("http://scrap-application.onrender.com")) {
+    base = base.replace(/^http:\/\//, "https://");
+  }
+  return base.replace(/^http/, "ws") + "/chat/ws";
+}
+
+export const WS_CHAT_URL = getWsChatUrl();
 
 /** Normalizes media/avatar URLs to point to the current production backend if saved with localhost/relative path */
 export function resolveMediaUrl(url?: string | null): string | null {
