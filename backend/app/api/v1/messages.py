@@ -146,23 +146,38 @@ def send_message(payload: MessageCreate, db: DB, user: CurrentUser):
         raise HTTPException(403, "This listing is already assigned to another collector")
 
     router = get_router()
+    now = datetime.now(timezone.utc)
     m = Message(
         id=router.colocated_id(listing.id),
         listing_id=listing.id,
         sender_id=user.id,
         recipient_id=recipient.id,
         body=payload.body,
+        created_at=now,
     )
     s_db.add(m)
     s_db.commit()
-    s_db.refresh(m)
-    out = message_out(m, sender=user, recipient=recipient)
+    out = MessageOut(
+        id=m.id,
+        listing_id=m.listing_id,
+        listing_title=listing.title,
+        sender_id=m.sender_id,
+        sender_name=user.display_name,
+        recipient_id=m.recipient_id,
+        recipient_name=recipient.display_name,
+        body=m.body,
+        created_at=now,
+    )
 
-    # Insert into Supabase Realtime database for instant broadcast
+    from app.api.v1.chat_ws import announce_http_message
+
+    announce_http_message(out)
+
+    # Mirror into Supabase Realtime chat DB in background (never blocks HTTP response)
     try:
-        from app.db.chat_db import insert_supabase_message
+        from app.db.chat_db import insert_supabase_message_bg
 
-        insert_supabase_message(
+        insert_supabase_message_bg(
             message_id=str(m.id),
             listing_id=str(listing.id),
             listing_title=listing.title,
@@ -171,13 +186,11 @@ def send_message(payload: MessageCreate, db: DB, user: CurrentUser):
             recipient_id=str(recipient.id),
             recipient_name=recipient.display_name,
             body=payload.body,
+            created_at=now,
         )
     except Exception:
         pass
 
-    from app.api.v1.chat_ws import announce_http_message
-
-    announce_http_message(out)
     return out
 
 

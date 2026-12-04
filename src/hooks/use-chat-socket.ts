@@ -1,13 +1,85 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { api, getTokens, WS_CHAT_URL, type ApiMessage, type UnreadOut } from "@/lib/api";
+import {
+  api,
+  getTokens,
+  refreshTokens,
+  WS_CHAT_URL,
+  type ApiMessage,
+  type UnreadOut,
+} from "@/lib/api";
 import { useAuth } from "@/hooks/use-auth";
 import { playChatChime } from "@/lib/sound";
 
 type TypingState = Record<string, boolean>; // key: `${listing_id}|${user_id}` -> is_typing
 type PresenceState = Record<string, boolean>; // key: user_id -> online
 type SeenWatermarks = Record<string, string>; // key: `${listing_id}|${peer_id}` -> read_at ISO string
+
+/** Maps confirmed server message IDs back to their original optimistic client_id so React never flickers/remounts bubbles. */
+const stableKeyByServerId = new Map<string, string>();
+
+export function registerClientKey(serverId: string, clientId: string) {
+  if (!serverId || !clientId) return;
+  stableKeyByServerId.set(serverId, clientId);
+  if (stableKeyByServerId.size > 500) {
+    const oldest = stableKeyByServerId.keys().next().value;
+    if (oldest) stableKeyByServerId.delete(oldest);
+  }
+}
+
+export function getStableMessageKey(id: string): string {
+  return stableKeyByServerId.get(id) ?? id;
+}
+
+export function isOptimisticId(id: string): boolean {
+  return id.startsWith("c-");
+}
+
+/**
+ * Merges a server GET /messages snapshot with existing local cache so in-flight
+ * optimistic ("c-...") messages are NEVER wiped out while waiting for ack/commit.
+ */
+export function mergeServerMessages(
+  prev: ApiMessage[] | undefined,
+  serverMsgs: ApiMessage[],
+): ApiMessage[] {
+  const safeServer = Array.isArray(serverMsgs)
+    ? serverMsgs.filter((m): m is ApiMessage => Boolean(m && typeof m === "object" && m.id))
+    : [];
+  if (!prev || prev.length === 0) return safeServer;
+
+  const pendingOptimistic = prev.filter((m) => m && isOptimisticId(m.id));
+  if (pendingOptimistic.length === 0) return safeServer;
+
+  const merged = [...safeServer];
+  for (const opt of pendingOptimistic) {
+    const optTs = new Date(opt.created_at).getTime();
+    const alreadyOnServer = safeServer.some(
+      (s) =>
+        s.listing_id === opt.listing_id &&
+        s.sender_id === opt.sender_id &&
+        s.recipient_id === opt.recipient_id &&
+        s.body === opt.body &&
+        Math.abs(new Date(s.created_at).getTime() - optTs) < 60_000,
+    );
+    if (alreadyOnServer) {
+      const match = safeServer.find(
+        (s) =>
+          s.listing_id === opt.listing_id &&
+          s.sender_id === opt.sender_id &&
+          s.recipient_id === opt.recipient_id &&
+          s.body === opt.body &&
+          Math.abs(new Date(s.created_at).getTime() - optTs) < 60_000,
+      );
+      if (match) registerClientKey(match.id, opt.id);
+    } else if (Date.now() - optTs < 120_000) {
+      merged.push(opt);
+    }
+  }
+
+  return merged.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+}
 
 /** Global hook for application-wide unread counts across all active chats */
 export function useUnreadChats() {
@@ -16,8 +88,8 @@ export function useUnreadChats() {
     queryKey: ["chat-unread"],
     queryFn: () => api<UnreadOut>("/chat/unread"),
     enabled: !!user?.id,
-    refetchInterval: 12000,
-    staleTime: 5000,
+    refetchInterval: 20000,
+    staleTime: 10000,
   });
 }
 
@@ -42,6 +114,8 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
   const pingTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastMarkedRead = useRef<Record<string, number>>({});
+  const hasConnectedOnce = useRef(false);
+  const isReadyRef = useRef(false);
 
   const markRead = useCallback(
     (listingId: string, peerId: string) => {
@@ -52,8 +126,9 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
       if (now - (lastMarkedRead.current[key] ?? 0) < 3000) return;
       lastMarkedRead.current[key] = now;
 
-      // 1. Send WebSocket frame if connected
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      // 1. Send over WebSocket when live; only fall back to HTTP when offline (avoids double DB writes)
+      let sentViaWs = false;
+      if (isReadyRef.current && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(
           JSON.stringify({
             type: "message.read",
@@ -61,15 +136,17 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
             peer_id: peerId,
           }),
         );
+        sentViaWs = true;
       }
 
-      // 2. HTTP fallback for guarantee (safely throttled)
-      api("/chat/read", {
-        method: "POST",
-        body: { listing_id: listingId, peer_id: peerId },
-      }).catch(() => {});
+      if (!sentViaWs) {
+        api("/chat/read", {
+          method: "POST",
+          body: { listing_id: listingId, peer_id: peerId },
+        }).catch(() => {});
+      }
 
-      // 3. Immediately clear local unread count in cache
+      // 2. Immediately clear local unread count in cache
       qc.setQueryData<UnreadOut>(["chat-unread"], (old) => {
         if (!old) return old;
         const nextConvs = old.conversations.filter(
@@ -81,7 +158,7 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
         };
       });
 
-      // 4. Clear arrival highlight for this thread
+      // 3. Clear arrival highlight for this thread
       setArrivedThreadKeys((prev) => {
         if (!prev.has(key)) return prev;
         const next = new Set(prev);
@@ -93,7 +170,12 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
   );
 
   const watchPresence = useCallback((userIds: string[]) => {
-    if (userIds.length > 0 && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (
+      isReadyRef.current &&
+      userIds.length > 0 &&
+      wsRef.current &&
+      wsRef.current.readyState === WebSocket.OPEN
+    ) {
       wsRef.current.send(
         JSON.stringify({
           type: "presence.watch",
@@ -107,9 +189,9 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
   const lastTypingSent = useRef<number>(0);
   const startTyping = useCallback((listingId: string, recipientId: string) => {
     const now = Date.now();
-    if (now - lastTypingSent.current < 1000) return;
+    if (now - lastTypingSent.current < 1500) return;
     lastTypingSent.current = now;
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (isReadyRef.current && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(
         JSON.stringify({
           type: "typing.start",
@@ -122,7 +204,7 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
 
   const stopTyping = useCallback((listingId: string, recipientId: string) => {
     lastTypingSent.current = 0;
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (isReadyRef.current && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(
         JSON.stringify({
           type: "typing.stop",
@@ -135,7 +217,7 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
 
   const sendChatMessage = useCallback(
     (listingId: string, recipientId: string, body: string, clientId: string): boolean => {
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      if (isReadyRef.current && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(
           JSON.stringify({
             type: "message.send",
@@ -155,6 +237,7 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
   useEffect(() => {
     if (!user?.id) return;
     let isDestroyed = false;
+    let reconnectAttempt = 0;
 
     const connect = () => {
       const token = getTokens()?.access;
@@ -169,12 +252,6 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
           ws.close();
           return;
         }
-        setIsConnected(true);
-
-        // Immediate sync on connect/reconnect
-        qc.invalidateQueries({ queryKey: ["messages"] });
-        qc.invalidateQueries({ queryKey: ["chat-unread"] });
-
         // Start heartbeat ping every 25 seconds
         if (pingTimer.current) clearInterval(pingTimer.current);
         pingTimer.current = setInterval(() => {
@@ -182,14 +259,6 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
             ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
           }
         }, 25000);
-
-        // If a chat is already open, watch presence and mark read
-        if (activeWithRef.current) {
-          ws.send(JSON.stringify({ type: "presence.watch", user_ids: [activeWithRef.current] }));
-          if (activeListingRef.current) {
-            markRead(activeListingRef.current, activeWithRef.current);
-          }
-        }
       };
 
       ws.onmessage = (event) => {
@@ -199,18 +268,32 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
 
           switch (data.type) {
             case "ready": {
-              // Connected and authenticated
+              reconnectAttempt = 0;
+              isReadyRef.current = true;
+              setIsConnected(true);
+
+              // Only resync missed messages on reconnect (avoid redundant initial double-fetch)
+              if (hasConnectedOnce.current) {
+                qc.invalidateQueries({ queryKey: ["messages"] });
+                qc.invalidateQueries({ queryKey: ["chat-unread"] });
+              }
+              hasConnectedOnce.current = true;
+
+              if (activeWithRef.current) {
+                ws.send(
+                  JSON.stringify({ type: "presence.watch", user_ids: [activeWithRef.current] }),
+                );
+                if (activeListingRef.current) {
+                  markRead(activeListingRef.current, activeWithRef.current);
+                }
+              }
               break;
             }
             case "message.new": {
               const newMsg = data.message as ApiMessage;
               if (newMsg && newMsg.id) {
-                // Update messages cache
+                // Single cache update (no redundant double re-render)
                 qc.setQueryData<ApiMessage[]>(["messages"], (old = []) => {
-                  if (old.some((m) => m.id === newMsg.id)) return old;
-                  return [...old, newMsg];
-                });
-                qc.setQueriesData<ApiMessage[]>({ queryKey: ["messages"] }, (old = []) => {
                   if (old.some((m) => m.id === newMsg.id)) return old;
                   return [...old, newMsg];
                 });
@@ -222,15 +305,12 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
                     activeWithRef.current === newMsg.recipient_id);
 
                 if (isFromOther) {
-                  // Play gentle audio arrival chime
                   playChatChime();
 
-                  // Highlight message & thread
                   const threadKey = `${newMsg.listing_id}|${newMsg.sender_id}`;
                   setArrivedMsgIds((prev) => new Set([...prev, newMsg.id]));
                   setArrivedThreadKeys((prev) => new Set([...prev, threadKey]));
 
-                  // Auto remove highlight after 6 seconds
                   setTimeout(() => {
                     setArrivedMsgIds((prev) => {
                       const next = new Set(prev);
@@ -242,20 +322,21 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
                       next.delete(threadKey);
                       return next;
                     });
-                  }, 6000);
+                  }, 5000);
 
                   if (isCurrentActive) {
-                    // Mark as read immediately since user is actively on this screen
+                    // Mark read right away when receiver is viewing this thread
+                    lastMarkedRead.current[threadKey] = 0;
                     markRead(newMsg.listing_id, newMsg.sender_id);
                   } else {
-                    // Increment unread count in ["chat-unread"]
                     qc.setQueryData<UnreadOut>(["chat-unread"], (old) => {
                       const convs = old?.conversations ? [...old.conversations] : [];
                       const idx = convs.findIndex(
                         (c) => c.listing_id === newMsg.listing_id && c.peer_id === newMsg.sender_id,
                       );
-                      if (idx >= 0) {
-                        convs[idx] = { ...convs[idx], unread: convs[idx].unread + 1 };
+                      const existing = idx >= 0 ? convs[idx] : undefined;
+                      if (existing) {
+                        convs[idx] = { ...existing, unread: existing.unread + 1 };
                       } else {
                         convs.push({
                           listing_id: newMsg.listing_id,
@@ -269,7 +350,6 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
                       };
                     });
 
-                    // Toast notification for incoming chat
                     toast.info(`New message from ${newMsg.sender_name}`, {
                       description: newMsg.body,
                       duration: 4500,
@@ -283,6 +363,9 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
               const ackMsg = data.message as ApiMessage;
               const clientId = data.client_id as string | undefined;
               if (ackMsg && ackMsg.id) {
+                if (clientId) {
+                  registerClientKey(ackMsg.id, clientId);
+                }
                 qc.setQueryData<ApiMessage[]>(["messages"], (old = []) => {
                   const idx = old.findIndex(
                     (m) => (clientId && m.id === clientId) || m.id === ackMsg.id,
@@ -292,33 +375,28 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
                     copy[idx] = ackMsg;
                     return copy;
                   }
-                  if (old.some((m) => m.id === ackMsg.id)) return old;
-                  return [...old, ackMsg];
-                });
-                qc.setQueriesData<ApiMessage[]>({ queryKey: ["messages"] }, (old = []) => {
-                  const idx = old.findIndex(
-                    (m) => (clientId && m.id === clientId) || m.id === ackMsg.id,
-                  );
-                  if (idx !== -1) {
-                    const copy = [...old];
-                    copy[idx] = ackMsg;
-                    return copy;
-                  }
-                  if (old.some((m) => m.id === ackMsg.id)) return old;
                   return [...old, ackMsg];
                 });
               }
               break;
             }
+            case "error": {
+              const refId = typeof data.ref === "string" ? data.ref : null;
+              if (refId && isOptimisticId(refId)) {
+                qc.setQueryData<ApiMessage[]>(["messages"], (old = []) =>
+                  old.filter((m) => m.id !== refId),
+                );
+                toast.error(String(data.message || "Could not send message"));
+              }
+              break;
+            }
             case "read": {
-              // Server broadcast: {"type":"read","listing_id":...,"reader_id":...,"peer_id":...,"read_at":...}
               const listingId = String(data.listing_id);
               const readerId = String(data.reader_id);
               const peerId = String(data.peer_id);
               const readAt = String(data.read_at);
 
               if (readerId === user.id) {
-                // I read this conversation on another device -> clear unread badge
                 qc.setQueryData<UnreadOut>(["chat-unread"], (old) => {
                   if (!old) return old;
                   const nextConvs = old.conversations.filter(
@@ -329,11 +407,11 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
                     conversations: nextConvs,
                   };
                 });
-              } else if (readerId === peerId) {
-                // Peer read my messages -> store seen watermark
+              } else {
+                // Peer read my messages -> store seen watermark keyed by listing|reader
                 setLastSeenWatermarks((prev) => ({
                   ...prev,
-                  [`${listingId}|${peerId}`]: readAt,
+                  [`${listingId}|${readerId}`]: readAt,
                 }));
               }
               break;
@@ -378,12 +456,26 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
+        isReadyRef.current = false;
         setIsConnected(false);
         if (pingTimer.current) clearInterval(pingTimer.current);
-        if (!isDestroyed) {
-          reconnectTimer.current = setTimeout(connect, 1000);
-        }
+        if (isDestroyed) return;
+
+        // If access token expired (4401), refresh token before reconnecting
+        const delay = Math.min(8000, 600 * Math.pow(1.6, reconnectAttempt));
+        reconnectAttempt += 1;
+
+        reconnectTimer.current = setTimeout(
+          async () => {
+            if (isDestroyed) return;
+            if (ev.code === 4401) {
+              await refreshTokens();
+            }
+            connect();
+          },
+          ev.code === 4401 ? 300 : delay,
+        );
       };
 
       ws.onerror = () => {
@@ -397,6 +489,7 @@ export function useChatSocket(activeListing?: string, activeWith?: string) {
 
     return () => {
       isDestroyed = true;
+      isReadyRef.current = false;
       if (pingTimer.current) clearInterval(pingTimer.current);
       if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
       Object.values(activeTypingTimers).forEach(clearTimeout);

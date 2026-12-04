@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   Check,
   CheckCheck,
+  Clock,
   Loader2,
   MessageCircle,
   Send,
@@ -19,7 +20,14 @@ import { useAuth } from "@/hooks/use-auth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { useChatSocket, useUnreadChats } from "@/hooks/use-chat-socket";
+import {
+  getStableMessageKey,
+  isOptimisticId,
+  mergeServerMessages,
+  registerClientKey,
+  useChatSocket,
+  useUnreadChats,
+} from "@/hooks/use-chat-socket";
 import { UserAvatar } from "@/components/UserAvatar";
 import { isChatSoundMuted, playChatChime, setChatSoundMuted } from "@/lib/sound";
 
@@ -140,10 +148,11 @@ export const Route = createFileRoute("/_authenticated/chats")({
 
 function ChatsPage() {
   const { user } = useAuth();
+  const qc = useQueryClient();
   const search = Route.useSearch();
   const navigate = useNavigate();
 
-  // Real-time WebSocket with fast fallback polling when disconnected
+  // Real-time WebSocket with fast fallback polling ONLY when disconnected
   const [activeWithState, setActiveWithState] = useState(search.with);
   const [activeListingState, setActiveListingState] = useState(search.listing);
   const [filterUnreadOnly, setFilterUnreadOnly] = useState(false);
@@ -171,9 +180,14 @@ function ChatsPage() {
 
   const { data: rawMsgs = [], isLoading } = useQuery({
     queryKey: ["messages"],
-    refetchInterval: search.with ? 1200 : 3000,
+    refetchInterval: isConnected ? 20000 : 2500,
     refetchOnWindowFocus: true,
-    queryFn: () => api<ApiMessage[]>("/messages").catch(() => []),
+    queryFn: async () => {
+      const serverMsgs = await api<ApiMessage[]>("/messages").catch(() => null);
+      const prev = qc.getQueryData<ApiMessage[]>(["messages"]);
+      if (serverMsgs === null) return prev ?? [];
+      return mergeServerMessages(prev, serverMsgs);
+    },
   });
 
   const msgs = useMemo(() => {
@@ -666,6 +680,7 @@ function Thread({
 
   const [isMuted, setIsMuted] = useState(isChatSoundMuted());
   const [showScrollDown, setShowScrollDown] = useState(false);
+  const isScrolledUpRef = useRef(false);
 
   const onMarkReadRef = useRef(onMarkRead);
   onMarkReadRef.current = onMarkRead;
@@ -676,10 +691,16 @@ function Thread({
   // Mark read once when conversation opens or when new messages arrive
   useEffect(() => {
     const convoKey = `${listing}|${other}`;
-    if (convoKey !== prevConvoKey.current || msgs.length !== prevMsgLength.current) {
+    const switchedConvo = convoKey !== prevConvoKey.current;
+    if (switchedConvo || msgs.length !== prevMsgLength.current) {
       prevConvoKey.current = convoKey;
       prevMsgLength.current = msgs.length;
       onMarkReadRef.current();
+    }
+    if (switchedConvo) {
+      isScrolledUpRef.current = false;
+      setShowScrollDown(false);
+      requestAnimationFrame(() => end.current?.scrollIntoView({ behavior: "auto" }));
     }
   }, [listing, other, msgs.length]);
 
@@ -689,13 +710,18 @@ function Thread({
   };
 
   useEffect(() => {
-    scrollToBottom();
-  }, [msgs.length, isPeerTyping]);
+    const last = msgs[msgs.length - 1];
+    const isMine = last?.sender_id === me;
+    if (isMine || !isScrolledUpRef.current) {
+      requestAnimationFrame(() => scrollToBottom(true));
+    }
+  }, [msgs.length, isPeerTyping, me]);
 
   const handleScroll = () => {
     if (!scrollContainer.current) return;
     const { scrollTop, scrollHeight, clientHeight } = scrollContainer.current;
     const isUp = scrollHeight - scrollTop - clientHeight > 120;
+    isScrolledUpRef.current = isUp;
     setShowScrollDown(isUp);
   };
 
@@ -726,6 +752,23 @@ function Thread({
     }
   };
 
+  const sendViaRestFallback = async (clientId: string, body: string) => {
+    const res = await api<ApiMessage>("/messages", {
+      method: "POST",
+      body: { listing_id: listing, recipient_id: other, body },
+    });
+    registerClientKey(res.id, clientId);
+    qc.setQueryData<ApiMessage[]>(["messages"], (old = []) => {
+      const idx = old.findIndex((m) => m.id === clientId || m.id === res.id);
+      if (idx !== -1) {
+        const copy = [...old];
+        copy[idx] = res;
+        return copy;
+      }
+      return [...old, res];
+    });
+  };
+
   const send = async () => {
     const body = text.trim();
     if (!body) return;
@@ -749,26 +792,33 @@ function Thread({
       created_at: new Date().toISOString(),
     };
 
-    qc.setQueriesData<ApiMessage[]>({ queryKey: ["messages"] }, (old = []) => [
-      ...old,
-      optimisticMsg,
-    ]);
+    isScrolledUpRef.current = false;
+    setShowScrollDown(false);
+    qc.setQueryData<ApiMessage[]>(["messages"], (old = []) => [...old, optimisticMsg]);
+    requestAnimationFrame(() => scrollToBottom(true));
 
-    // 3. Send via WebSocket (or fallback to REST API)
+    // 3. Send via WebSocket (with silent half-open fallback) or REST API
     try {
       const sentViaWs = onSendMessage(listing, other, body, clientId);
       if (!sentViaWs) {
-        const res = await api<ApiMessage>("/messages", {
-          method: "POST",
-          body: { listing_id: listing, recipient_id: other, body },
-        });
-        qc.setQueriesData<ApiMessage[]>({ queryKey: ["messages"] }, (old = []) =>
-          old.map((m) => (m.id === clientId ? res : m)),
-        );
+        await sendViaRestFallback(clientId, body);
+      } else {
+        // Safety net: if WS frame wasn't acked within 8s (e.g. half-open mobile socket), retry over REST
+        setTimeout(() => {
+          const current = qc.getQueryData<ApiMessage[]>(["messages"]) ?? [];
+          if (current.some((m) => m.id === clientId)) {
+            sendViaRestFallback(clientId, body).catch(() => {
+              qc.setQueryData<ApiMessage[]>(["messages"], (old = []) =>
+                old.filter((m) => m.id !== clientId),
+              );
+              toast.error("Message failed to deliver. Please retry.");
+            });
+          }
+        }, 8000);
       }
     } catch (err) {
       // Revert optimistic message if network failed
-      qc.setQueriesData<ApiMessage[]>({ queryKey: ["messages"] }, (old = []) =>
+      qc.setQueryData<ApiMessage[]>(["messages"], (old = []) =>
         old.filter((m) => m.id !== clientId),
       );
       setText(body);
@@ -872,6 +922,7 @@ function Thread({
         ) : (
           msgs.map((m, idx) => {
             const isMe = m.sender_id === me;
+            const isPending = isMe && isOptimisticId(m.id);
             const isArrived = arrivedMsgIds.has(m.id);
 
             const prev = idx > 0 ? msgs[idx - 1] : null;
@@ -880,11 +931,12 @@ function Thread({
             // Calculate seen status for sender messages
             const isSeen =
               isMe &&
+              !isPending &&
               peerSeenWatermark &&
               new Date(peerSeenWatermark).getTime() >= new Date(m.created_at).getTime();
 
             return (
-              <div key={m.id} className="space-y-1.5">
+              <div key={getStableMessageKey(m.id)} className="space-y-1.5">
                 {showDate && (
                   <div className="flex justify-center my-2">
                     <span className="rounded-full bg-card/90 px-3 py-0.5 text-[11px] font-semibold text-muted-foreground shadow-xs border border-border/50 select-none">
@@ -895,10 +947,11 @@ function Thread({
 
                 <div
                   className={cn(
-                    "relative max-w-[85%] sm:max-w-[72%] rounded-2xl px-3 py-1.5 text-[13.5px] transition-all duration-300",
+                    "relative max-w-[85%] sm:max-w-[72%] rounded-2xl px-3 py-1.5 text-[13.5px] transition-all duration-200",
                     isMe
                       ? "ml-auto bg-primary text-primary-foreground rounded-tr-xs shadow-xs"
                       : "mr-auto bg-card text-foreground rounded-tl-xs border border-border/70 shadow-xs",
+                    isPending && "opacity-90",
                     isArrived &&
                       !isMe &&
                       "ring-1 ring-emerald-500/70 bg-emerald-50/70 dark:bg-emerald-950/40 animate-in fade-in zoom-in-[0.98] duration-300",
@@ -927,16 +980,20 @@ function Thread({
                         })}
                       </span>
 
-                      {/* Delivery / Read checkmarks for sender */}
+                      {/* Sending / Delivered / Seen checkmarks for sender */}
                       {isMe && (
                         <span
-                          title={isSeen ? "Seen by recipient" : "Delivered"}
+                          title={
+                            isPending ? "Sending…" : isSeen ? "Seen by recipient" : "Delivered"
+                          }
                           className="inline-flex"
                         >
-                          {isSeen ? (
+                          {isPending ? (
+                            <Clock className="size-3 opacity-65" />
+                          ) : isSeen ? (
                             <CheckCheck className="size-3.5 text-emerald-300" />
                           ) : (
-                            <Check className="size-3.5 opacity-70" />
+                            <Check className="size-3.5 opacity-80" />
                           )}
                         </span>
                       )}

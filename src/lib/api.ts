@@ -428,7 +428,7 @@ export const storeTokenResponse = (r: TokenResponse) =>
 export const SESSION_EXPIRED_EVENT = "scrapmart:session-expired";
 
 let refreshing: Promise<boolean> | null = null;
-function refreshTokens(): Promise<boolean> {
+export function refreshTokens(): Promise<boolean> {
   refreshing ??= (async () => {
     const t = getTokens();
     if (!t) return false;

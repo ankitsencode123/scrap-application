@@ -389,44 +389,88 @@ def _authenticate_sync(token: str) -> dict[str, Any]:
         }
 
 
-def _authorize_pair_sync(sender_id: uuid.UUID, listing_id: uuid.UUID, peer_id: uuid.UUID) -> None:
+def _authorize_pair_sync(
+    sender_id: uuid.UUID, listing_id: uuid.UUID, peer_id: uuid.UUID
+) -> tuple[str, str, str]:
     with open_db() as db:
-        _load_pair(db, listing_id, sender_id, peer_id, require_open=True)
+        _, listing, sender, recipient = _load_pair(db, listing_id, sender_id, peer_id, require_open=True)
+        return listing.title, sender.display_name, recipient.display_name
 
 
-def _persist_message_sync(sender_id: uuid.UUID, payload: MessageCreate) -> dict[str, Any]:
+def _persist_message_sync(
+    sender_id: uuid.UUID,
+    payload: MessageCreate,
+    cached_meta: tuple[str, str, str] | None = None,
+    client_id: str | None = None,
+) -> tuple[dict[str, Any], tuple[str, str, str]]:
+    now = utcnow()
+    msg_id = get_router().colocated_id(payload.listing_id)
     with open_db() as db:
-        s_db, listing, sender, recipient = _load_pair(
-            db, payload.listing_id, sender_id, payload.recipient_id, require_open=True
-        )
-        m = Message(
-            id=get_router().colocated_id(listing.id),
-            listing_id=listing.id,
-            sender_id=sender.id,
-            recipient_id=recipient.id,
-            body=payload.body,
-        )
-        s_db.add(m)
-        s_db.commit()
-        s_db.refresh(m)
-
-        try:
-            from app.db.chat_db import insert_supabase_message
-
-            insert_supabase_message(
-                message_id=str(m.id),
-                listing_id=str(listing.id),
-                listing_title=listing.title,
-                sender_id=str(sender.id),
-                sender_name=sender.display_name,
-                recipient_id=str(recipient.id),
-                recipient_name=recipient.display_name,
+        if cached_meta is not None:
+            listing_title, sender_name, recipient_name = cached_meta
+            s_db = db.for_id(payload.listing_id)
+            m = Message(
+                id=msg_id,
+                listing_id=payload.listing_id,
+                sender_id=sender_id,
+                recipient_id=payload.recipient_id,
                 body=payload.body,
+                created_at=now,
             )
-        except Exception:
-            pass
+            s_db.add(m)
+            s_db.commit()
+            wire = MessageOut(
+                id=m.id,
+                listing_id=m.listing_id,
+                listing_title=listing_title,
+                sender_id=m.sender_id,
+                sender_name=sender_name,
+                recipient_id=m.recipient_id,
+                recipient_name=recipient_name,
+                body=m.body,
+                created_at=now,
+            ).model_dump(mode="json")
+            meta = cached_meta
+        else:
+            s_db, listing, sender, recipient = _load_pair(
+                db, payload.listing_id, sender_id, payload.recipient_id, require_open=True
+            )
+            m = Message(
+                id=msg_id,
+                listing_id=listing.id,
+                sender_id=sender.id,
+                recipient_id=recipient.id,
+                body=payload.body,
+                created_at=now,
+            )
+            s_db.add(m)
+            s_db.commit()
+            listing_title = listing.title
+            sender_name = sender.display_name
+            recipient_name = recipient.display_name
+            wire = _wire_message(m, listing, sender, recipient)
+            meta = (listing_title, sender_name, recipient_name)
 
-        return _wire_message(m, listing, sender, recipient)
+    # Non-blocking background mirror to dedicated Supabase chat DB (never stalls WS broadcast)
+    try:
+        from app.db.chat_db import insert_supabase_message_bg
+
+        insert_supabase_message_bg(
+            message_id=str(msg_id),
+            listing_id=str(payload.listing_id),
+            listing_title=listing_title,
+            sender_id=str(sender_id),
+            sender_name=sender_name,
+            recipient_id=str(payload.recipient_id),
+            recipient_name=recipient_name,
+            body=payload.body,
+            client_id=client_id,
+            created_at=now,
+        )
+    except Exception:
+        pass
+
+    return wire, meta
 
 
 def _mark_read_sync(reader_id: uuid.UUID, listing_id: uuid.UUID, peer_id: uuid.UUID) -> datetime:
@@ -705,6 +749,7 @@ class Connection:
         self.last_strike = 0.0
         # caches
         self.authz: dict[tuple[uuid.UUID, uuid.UUID], float] = {}
+        self.authz_meta: dict[tuple[uuid.UUID, uuid.UUID], tuple[float, str, str, str]] = {}
         self.presence_ok: dict[uuid.UUID, float] = {}
         self.watching: set[uuid.UUID] = set()
         self.last_presence_touch = time.monotonic()
@@ -927,11 +972,12 @@ class ChatHub:
 
     # ---- publishing --------------------------------------------------------------------------
     async def publish(self, topic: str, event: dict[str, Any], *, exclude: str | None = None) -> None:
-        """Deliver to local subscribers immediately and to other instances via the backplane."""
+        """Deliver to local subscribers immediately and fan out to other instances without blocking."""
         payload = _dumps(event)
         self._deliver_local(topic, payload, exclude)
-        envelope = f'{{"o":{json.dumps(self.instance_id)},"x":{json.dumps(exclude)},"e":{payload}}}'
-        await self.backplane.publish(topic, envelope)
+        if not isinstance(self.backplane, LocalBackplane):
+            envelope = f'{{"o":{json.dumps(self.instance_id)},"x":{json.dumps(exclude)},"e":{payload}}}'
+            self.spawn(self.backplane.publish(topic, envelope))
 
     def publish_threadsafe(self, topic: str, event: dict[str, Any], *, exclude: str | None = None) -> bool:
         """Entry point for sync code running in worker threads (legacy REST routes)."""
@@ -1045,10 +1091,13 @@ async def _authorize_cached(conn: Connection, listing_id: uuid.UUID, peer_id: uu
     key, now = (listing_id, peer_id), time.monotonic()
     if conn.authz.get(key, 0.0) > now:
         return
-    await run_in_threadpool(_authorize_pair_sync, conn.user_id, listing_id, peer_id)
+    meta = await run_in_threadpool(_authorize_pair_sync, conn.user_id, listing_id, peer_id)
     if len(conn.authz) > 512:
         conn.authz = {k: v for k, v in conn.authz.items() if v > now}
-    conn.authz[key] = now + AUTHZ_CACHE_TTL_S
+        conn.authz_meta = {k: v for k, v in conn.authz_meta.items() if v[0] > now}
+    expiry = now + AUTHZ_CACHE_TTL_S
+    conn.authz[key] = expiry
+    conn.authz_meta[key] = (expiry, meta[0], meta[1], meta[2])
 
 
 async def _h_ping(conn: Connection, frame: dict[str, Any]) -> None:
@@ -1063,10 +1112,17 @@ async def _h_send(conn: Connection, frame: dict[str, Any]) -> None:
     if client_id and (dup := hub.idem_get(conn.user_id, client_id)):
         conn.send({"type": "message.ack", "client_id": client_id, "message": dup, "duplicate": True})
         return
-    wire = await run_in_threadpool(_persist_message_sync, conn.user_id, payload)
+
+    key, now = (payload.listing_id, payload.recipient_id), time.monotonic()
+    cached = conn.authz_meta.get(key)
+    cached_meta = (cached[1], cached[2], cached[3]) if (cached and cached[0] > now) else None
+
+    wire, meta = await run_in_threadpool(_persist_message_sync, conn.user_id, payload, cached_meta, client_id)
     if client_id:
         hub.idem_put(conn.user_id, client_id, wire)
-    conn.authz[(payload.listing_id, payload.recipient_id)] = time.monotonic() + AUTHZ_CACHE_TTL_S
+    expiry = time.monotonic() + AUTHZ_CACHE_TTL_S
+    conn.authz[key] = expiry
+    conn.authz_meta[key] = (expiry, meta[0], meta[1], meta[2])
     await conn.typing.stop(payload.listing_id, payload.recipient_id)  # sending ends typing
     await hub.announce_message(wire, origin=conn, client_id=client_id)
 
