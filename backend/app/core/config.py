@@ -37,6 +37,20 @@ def normalize_redis_url(url: str | None) -> str:
     return url
 
 
+def normalize_github_repo(repo: str | None) -> str:
+    """Normalize 'https://github.com/owner/repo.git' or 'owner/repo' -> 'owner/repo'."""
+    if not repo:
+        return ""
+    val = repo.strip().strip("'\"")
+    for prefix in ("https://github.com/", "http://github.com/", "git@github.com:"):
+        if val.startswith(prefix):
+            val = val[len(prefix):]
+            break
+    if val.endswith(".git"):
+        val = val[:-4]
+    return val.strip("/")
+
+
 class Settings:
     def __init__(self) -> None:
         self.ENV = os.getenv("ENV", "development")
@@ -102,6 +116,25 @@ class Settings:
         else:
             self.PUBLIC_BASE_URL = configured_base or "http://localhost:8000"
         self.LOCAL_UPLOAD_DIR = os.getenv("LOCAL_UPLOAD_DIR", "./uploads")
+
+        # Encrypted GitHub Object Storage configuration
+        self.GITHUB_STORAGE_TOKEN = os.getenv("GITHUB_STORAGE_TOKEN", "").strip()
+        self.GITHUB_STORAGE_REPO = normalize_github_repo(os.getenv("GITHUB_STORAGE_REPO", ""))
+        self.GITHUB_STORAGE_BRANCH = os.getenv("GITHUB_STORAGE_BRANCH", "main").strip() or "main"
+        self.GITHUB_STORAGE_PREFIX = os.getenv("GITHUB_STORAGE_PREFIX", "objects").strip() or "objects"
+        self.GITHUB_API_BASE = os.getenv("GITHUB_API_BASE", "https://api.github.com").rstrip("/")
+        self.STORAGE_ENCRYPTION_KEYS = os.getenv("STORAGE_ENCRYPTION_KEYS", "").strip()
+        self.STORAGE_ACTIVE_KEY_ID = os.getenv("STORAGE_ACTIVE_KEY_ID", "").strip()
+        self.STORAGE_PATH_SECRET = os.getenv("STORAGE_PATH_SECRET", "").strip()
+        self.STORAGE_CACHE_BYTES = int(os.getenv("STORAGE_CACHE_BYTES", str(64 * 1024 * 1024)))
+        raw_media_base = os.getenv("MEDIA_PUBLIC_BASE", "").strip().rstrip("/")
+        if not raw_media_base:
+            self.MEDIA_PUBLIC_BASE = f"{self.PUBLIC_BASE_URL}{self.API_PREFIX}/media"
+        elif raw_media_base.startswith(("http://", "https://")):
+            self.MEDIA_PUBLIC_BASE = raw_media_base
+        else:
+            rel = raw_media_base if raw_media_base.startswith("/") else f"/{raw_media_base}"
+            self.MEDIA_PUBLIC_BASE = f"{self.PUBLIC_BASE_URL}{rel}"
 
         # Redis configurations
         self.REDIS_URL = normalize_redis_url(os.getenv("REDIS_URL", ""))

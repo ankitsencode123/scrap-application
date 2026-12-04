@@ -26,7 +26,13 @@ os.environ["MAP_REDIS_URL"] = ""
 os.environ["REDIS_URL"] = ""
 os.environ["REDIS_CACHE_URL"] = ""
 os.environ["REDIS_FALLBACK_URL"] = ""
-os.environ.pop("S3_BUCKET", None)
+os.environ["S3_BUCKET"] = ""
+os.environ["GITHUB_STORAGE_TOKEN"] = ""
+os.environ["GITHUB_STORAGE_REPO"] = ""
+os.environ["STORAGE_ENCRYPTION_KEYS"] = ""
+os.environ["STORAGE_PATH_SECRET"] = ""
+os.environ["MEDIA_PUBLIC_BASE"] = ""
+os.environ["CHAT_DATABASE_URL"] = ""
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402

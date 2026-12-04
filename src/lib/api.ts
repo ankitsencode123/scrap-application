@@ -36,16 +36,26 @@ export function resolveMediaUrl(url?: string | null): string | null {
     return raw.replace(/^https?:\/\/(localhost|127\.0\.0\.1):8000/, backendBase);
   }
 
-  // If a relative /media path was stored
-  if (raw.startsWith("/media/") || raw.startsWith("media/")) {
+  // If a relative /api/v1/media or /media path was stored
+  if (
+    raw.startsWith("/api/v1/media/") ||
+    raw.startsWith("api/v1/media/") ||
+    raw.startsWith("/media/") ||
+    raw.startsWith("media/")
+  ) {
     const cleanPath = raw.startsWith("/") ? raw : `/${raw}`;
     return `${backendBase}${cleanPath}`;
   }
 
-  // If a direct avatars or uploads storage key was stored
-  if (raw.startsWith("/avatars/") || raw.startsWith("avatars/")) {
+  // If a direct avatars, listings, or uploads storage key was stored
+  if (
+    raw.startsWith("/avatars/") ||
+    raw.startsWith("avatars/") ||
+    raw.startsWith("/listings/") ||
+    raw.startsWith("listings/")
+  ) {
     const cleanPath = raw.startsWith("/") ? raw : `/${raw}`;
-    return `${backendBase}/media${cleanPath}`;
+    return `${backendBase}/api/v1/media${cleanPath}`;
   }
 
   if (raw.startsWith("/uploads/") || raw.startsWith("uploads/")) {

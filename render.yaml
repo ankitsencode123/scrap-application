@@ -65,4 +65,20 @@ services:
         value: https://khdbvhcdvtqmreatcssb.supabase.co
       - key: SUPABASE_STORAGE_BUCKET
         value: scrapmart-media
+      - key: GITHUB_STORAGE_TOKEN
+        sync: false
+      - key: GITHUB_STORAGE_REPO
+        value: sujitroy4457-gif/object-storage-scrap
+      - key: GITHUB_STORAGE_BRANCH
+        value: main
+      - key: GITHUB_STORAGE_PREFIX
+        value: objects
+      - key: STORAGE_ENCRYPTION_KEYS
+        sync: false
+      - key: STORAGE_PATH_SECRET
+        sync: false
+      - key: MEDIA_PUBLIC_BASE
+        value: /api/v1/media
+      - key: STORAGE_CACHE_BYTES
+        value: "67108864"
 

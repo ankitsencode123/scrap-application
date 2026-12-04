@@ -241,8 +241,8 @@ def update_listing(listing_id: uuid.UUID, payload: ListingUpdate, db: DB, seller
         ]
     s_db.commit()
     emit_listing_event("listing.status", listing)
-    for key in removed_keys:
-        storage.delete(key)
+    if removed_keys:
+        storage.delete_many(removed_keys)
     return fetch_listing_out(db, seller, listing.id)
 
 

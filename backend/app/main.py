@@ -3,20 +3,21 @@
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import Response
 
 from app.api.v1.router import api
 from app.core.config import log, settings
 from app.core.cursor_pagination import install_cursor_handlers
+from app.core.github_object_storage import build_media_router
 from app.core.shard_router import (
     close_router,
     get_router,
     init_router,
     install_fastapi_handlers,
 )
-from app.core.storage import LocalStorage, storage
+from app.core.storage import GitHubStorage, storage
 
 # Make sure every model is registered on Base.metadata before create_all().
 from app.db import models  # noqa: F401
@@ -60,11 +61,18 @@ async def lifespan(app: FastAPI):
 
     from app.api.v1 import chat_ws
 
+    await storage.astart()
     await chat_ws.startup()
 
-    log.info("ScrapMart API started (env=%s, shards=%s)", settings.ENV, router.shard_ids)
+    log.info(
+        "ScrapMart API started (env=%s, shards=%s, storage=%s)",
+        settings.ENV,
+        router.shard_ids,
+        storage.backend_name,
+    )
     yield
     await chat_ws.shutdown()
+    await storage.aclose()
     close_router()
 
 
@@ -94,19 +102,40 @@ app.add_middleware(
 
 app.include_router(api)
 
-@app.api_route("/media/{key:path}", methods=["GET", "HEAD"], tags=["Media"])
-def get_media_file(key: str):
-    from fastapi.responses import Response
+_MEDIA_ALLOWED_PREFIXES = ("listings/", "avatars/")
+_MEDIA_CACHE_CONTROL = "public, max-age=31536000, immutable"
 
-    item = storage.get(key)
+
+async def _serve_media(key: str, request: Request) -> Response:
+    if not key.startswith(_MEDIA_ALLOWED_PREFIXES):
+        raise HTTPException(404, "Media file not found")
+    item = await storage.aget_blob(key)
     if not item:
         raise HTTPException(404, "Media file not found")
-    data, content_type = item
-    return Response(
-        content=data,
-        media_type=content_type,
-        headers={"Cache-Control": "public, max-age=31536000, immutable"},
-    )
+    data, content_type, etag = item
+    headers = {
+        "Cache-Control": _MEDIA_CACHE_CONTROL,
+        "X-Content-Type-Options": "nosniff",
+    }
+    if etag:
+        headers["ETag"] = f'"{etag}"'
+        if request.headers.get("if-none-match", "").strip('"') == etag:
+            return Response(status_code=304, headers=headers)
+    return Response(content=data, media_type=content_type, headers=headers)
+
+
+if isinstance(storage, GitHubStorage):
+    # Mount EncryptedGitHubStorage's native ETag/immutable router at /api/v1/media/{key:path}
+    app.include_router(build_media_router(storage.inner), prefix=settings.API_PREFIX, tags=["Media"])
+else:
+    @app.api_route(f"{settings.API_PREFIX}/media/{{key:path}}", methods=["GET", "HEAD"], tags=["Media"])
+    async def get_api_media_file(key: str, request: Request):
+        return await _serve_media(key, request)
+
+
+@app.api_route("/media/{key:path}", methods=["GET", "HEAD"], tags=["Media"])
+async def get_media_file(key: str, request: Request):
+    return await _serve_media(key, request)
 
 
 @app.api_route("/health", methods=["GET", "HEAD"], tags=["Meta"])
@@ -115,6 +144,7 @@ def health():
         "status": "ok",
         "shards": len(get_router().shard_ids),
         "redis_configured": bool(settings.MAP_REDIS_URL or settings.REDIS_URL),
+        "storage": storage.backend_name,
     }
 
 
@@ -127,12 +157,16 @@ def root_health():
     }
 
 
-
 @app.get("/redis/status", tags=["Meta"])
 def redis_status():
     from app.core.redis_client import get_redis_health
 
     return get_redis_health()
+
+
+@app.get("/storage/status", tags=["Meta"])
+async def storage_status():
+    return await storage.ahealth()
 
 
 @app.get("/shards/status", tags=["Meta"])

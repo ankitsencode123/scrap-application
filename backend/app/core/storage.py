@@ -1,15 +1,32 @@
-"""Section 7: image storage (S3-compatible or local disk) + image processing."""
+"""Section 7: image storage (Encrypted GitHub, S3-compatible, Supabase, or local disk) + image processing."""
 
+import asyncio
 import io
 from pathlib import Path
+from typing import Any
 
 from fastapi import HTTPException, status
 from PIL import Image, ImageOps
 
 from app.core.config import log, settings
+from app.core.github_object_storage import (
+    CircuitOpen,
+    ConfigError,
+    EncryptedGitHubStorage,
+    IntegrityError,
+    InvalidKey,
+    ObjectNotFound,
+    ObjectTooLarge,
+    RateLimited,
+    Settings as GitHubStorageSettings,
+    StorageError,
+    validate_key,
+)
 
 
 class StorageBackend:
+    backend_name: str = "base"
+
     def save(self, data: bytes, key: str, content_type: str = "image/jpeg") -> str:
         raise NotImplementedError
 
@@ -18,6 +35,10 @@ class StorageBackend:
 
     def delete(self, key: str) -> None:
         raise NotImplementedError
+
+    def delete_many(self, keys: list[str]) -> None:
+        for key in keys:
+            self.delete(key)
 
     def get(self, key: str) -> tuple[bytes, str] | None:
         raise NotImplementedError
@@ -29,8 +50,41 @@ class StorageBackend:
         prefix = self.public_prefix() + "/"
         return url[len(prefix):] if url.startswith(prefix) and len(url) > len(prefix) else None
 
+    # ---- async lifecycle & operations (default threadpool bridge for sync backends) ----
+    async def astart(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+    async def ahealth(self) -> dict[str, Any]:
+        return {"backend": self.backend_name, "ok": True}
+
+    async def asave(self, data: bytes, key: str, content_type: str = "image/jpeg") -> str:
+        return await asyncio.to_thread(self.save, data, key, content_type)
+
+    async def asave_batch(self, items: list[tuple[bytes, str, str]]) -> list[str]:
+        return await asyncio.to_thread(self.save_batch, items)
+
+    async def aget(self, key: str) -> tuple[bytes, str] | None:
+        return await asyncio.to_thread(self.get, key)
+
+    async def aget_blob(self, key: str) -> tuple[bytes, str, str | None] | None:
+        item = await self.aget(key)
+        if item is None:
+            return None
+        return item[0], item[1], None
+
+    async def adelete(self, key: str) -> None:
+        await asyncio.to_thread(self.delete, key)
+
+    async def adelete_many(self, keys: list[str]) -> None:
+        await asyncio.to_thread(self.delete_many, keys)
+
 
 class LocalStorage(StorageBackend):
+    backend_name = "local"
+
     def __init__(self, base_dir: str, public_base: str):
         self.base = Path(base_dir).resolve()
         self.base.mkdir(parents=True, exist_ok=True)
@@ -61,6 +115,8 @@ class LocalStorage(StorageBackend):
 
 class S3Storage(StorageBackend):
     """Works with AWS S3, Cloudflare R2, Supabase Storage, MinIO, DigitalOcean Spaces..."""
+
+    backend_name = "s3"
 
     def __init__(self):
         import boto3  # lazy import
@@ -108,6 +164,8 @@ class S3Storage(StorageBackend):
 
 class SupabaseStorage(StorageBackend):
     """Persistent storage backed by Supabase Storage Bucket & Supabase PostgreSQL (media_files table)."""
+
+    backend_name = "supabase"
 
     def __init__(
         self,
@@ -257,14 +315,179 @@ class SupabaseStorage(StorageBackend):
             log.warning("Could not delete %s from Supabase media_files", key)
 
 
-def build_storage() -> StorageBackend:
-    if settings.S3_BUCKET:
-        return S3Storage()
+class GitHubStorage(StorageBackend):
+    """Encrypted, group-committing GitHub object storage adapter for ScrapMart."""
+
+    backend_name = "github_encrypted"
+
+    def __init__(
+        self,
+        gh_settings: GitHubStorageSettings,
+        public_base_origin: str,
+        *,
+        fallback: StorageBackend | None = None,
+        transport: Any = None,
+    ) -> None:
+        self.gh_settings = gh_settings
+        self.public_base_origin = public_base_origin.rstrip("/")
+        self.fallback = fallback
+        self._transport = transport
+        self.inner = EncryptedGitHubStorage(gh_settings, transport=transport)
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def public_prefix(self) -> str:
+        return self.gh_settings.public_base
+
+    def key_from_url(self, url: str) -> str | None:
+        candidates = (
+            self.public_prefix() + "/",
+            f"{self.public_base_origin}{settings.API_PREFIX}/media/",
+            f"{self.public_base_origin}/media/",
+            f"{settings.API_PREFIX}/media/",
+            "/media/",
+        )
+        for prefix in candidates:
+            if url.startswith(prefix) and len(url) > len(prefix):
+                key = url[len(prefix):]
+                try:
+                    return validate_key(key)
+                except InvalidKey:
+                    return None
+        return None
+
+    @staticmethod
+    def _raise_http(exc: StorageError) -> None:
+        if isinstance(exc, ObjectTooLarge):
+            raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, str(exc)) from exc
+        if isinstance(exc, InvalidKey):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+        if isinstance(exc, (RateLimited, CircuitOpen)):
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
+        if isinstance(exc, IntegrityError):
+            log.error("Encrypted GitHub storage integrity failure: %s", exc)
+            raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Object unavailable") from exc
+        if isinstance(exc, ConfigError):
+            log.error("Encrypted GitHub storage config error: %s", exc)
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Image storage configuration error") from exc
+        log.exception("Encrypted GitHub storage error")
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Image storage is unavailable, try again") from exc
+
+    def _capture_loop(self) -> None:
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+
+    def _run_sync(self, coro: Any) -> Any:
+        if self._loop is not None and self._loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+            return fut.result(timeout=max(60.0, self.gh_settings.http_timeout * 2))
+        return asyncio.run(coro)
+
+    async def astart(self) -> None:
+        self._capture_loop()
+        if self.inner._closed:
+            self.inner = EncryptedGitHubStorage(self.gh_settings, transport=self._transport)
+        try:
+            await self.inner.start()
+            log.info(
+                "Encrypted GitHub storage ready (repo=%s, branch=%s, prefix=%s)",
+                self.gh_settings.repo,
+                self.gh_settings.branch,
+                self.gh_settings.prefix,
+            )
+        except StorageError as exc:
+            log.error("Encrypted GitHub storage startup warning (will retry on demand): %s", exc)
+
+    async def aclose(self) -> None:
+        try:
+            await self.inner.close()
+        finally:
+            self._loop = None
+
+    async def ahealth(self) -> dict[str, Any]:
+        self._capture_loop()
+        try:
+            info = await self.inner.health()
+            return {"backend": self.backend_name, "repo": self.gh_settings.repo, **info}
+        except StorageError as exc:
+            return {"backend": self.backend_name, "repo": self.gh_settings.repo, "ok": False, "error": str(exc)}
+
+    async def asave(self, data: bytes, key: str, content_type: str = "image/jpeg") -> str:
+        self._capture_loop()
+        try:
+            return await self.inner.save(key, data, content_type)
+        except StorageError as exc:
+            self._raise_http(exc)
+            raise  # unreachable
+
+    async def asave_batch(self, items: list[tuple[bytes, str, str]]) -> list[str]:
+        self._capture_loop()
+        if not items:
+            return []
+        try:
+            return await self.inner.save_batch([(key, data, ct) for data, key, ct in items])
+        except StorageError as exc:
+            self._raise_http(exc)
+            raise  # unreachable
+
+    async def aget_blob(self, key: str) -> tuple[bytes, str, str | None] | None:
+        self._capture_loop()
+        try:
+            blob = await self.inner.get(key)
+            return blob.data, blob.content_type, blob.etag
+        except (InvalidKey, ObjectNotFound):
+            if self.fallback is not None:
+                legacy = await self.fallback.aget(key)
+                if legacy is not None:
+                    return legacy[0], legacy[1], None
+            return None
+        except StorageError as exc:
+            self._raise_http(exc)
+            raise  # unreachable
+
+    async def aget(self, key: str) -> tuple[bytes, str] | None:
+        res = await self.aget_blob(key)
+        return (res[0], res[1]) if res is not None else None
+
+    async def adelete(self, key: str) -> None:
+        self._capture_loop()
+        try:
+            await self.inner.delete(key)
+        except StorageError as exc:
+            log.warning("Could not delete %s from GitHub storage: %s", key, exc)
+
+    async def adelete_many(self, keys: list[str]) -> None:
+        self._capture_loop()
+        if not keys:
+            return
+        try:
+            await self.inner.delete_many(keys)
+        except StorageError as exc:
+            log.warning("Could not delete %d keys from GitHub storage: %s", len(keys), exc)
+
+    # Sync wrappers for legacy sync FastAPI endpoints (e.g. update_listing)
+    def save(self, data: bytes, key: str, content_type: str = "image/jpeg") -> str:
+        return self._run_sync(self.asave(data, key, content_type))
+
+    def save_batch(self, items: list[tuple[bytes, str, str]]) -> list[str]:
+        return self._run_sync(self.asave_batch(items))
+
+    def get(self, key: str) -> tuple[bytes, str] | None:
+        return self._run_sync(self.aget(key))
+
+    def delete(self, key: str) -> None:
+        self._run_sync(self.adelete(key))
+
+    def delete_many(self, keys: list[str]) -> None:
+        self._run_sync(self.adelete_many(keys))
+
+
+def _build_supabase_storage() -> SupabaseStorage | None:
     supabase_db = getattr(settings, "CHAT_DATABASE_URL", "") or (
         settings.DATABASE_URL if "supabase" in settings.DATABASE_URL else ""
     )
     if supabase_db and "supabase" in supabase_db:
-        log.info("Using Supabase persistent media storage")
         return SupabaseStorage(
             db_url=supabase_db,
             public_base=settings.PUBLIC_BASE_URL,
@@ -272,6 +495,43 @@ def build_storage() -> StorageBackend:
             supabase_key=settings.SUPABASE_KEY,
             bucket=settings.SUPABASE_STORAGE_BUCKET,
         )
+    return None
+
+
+def build_storage() -> StorageBackend:
+    if settings.GITHUB_STORAGE_TOKEN and settings.GITHUB_STORAGE_REPO:
+        gh_env = {
+            "GITHUB_STORAGE_TOKEN": settings.GITHUB_STORAGE_TOKEN,
+            "GITHUB_STORAGE_REPO": settings.GITHUB_STORAGE_REPO,
+            "GITHUB_STORAGE_BRANCH": settings.GITHUB_STORAGE_BRANCH,
+            "GITHUB_STORAGE_PREFIX": settings.GITHUB_STORAGE_PREFIX,
+            "GITHUB_API_BASE": settings.GITHUB_API_BASE,
+            "STORAGE_ENCRYPTION_KEYS": settings.STORAGE_ENCRYPTION_KEYS,
+            "STORAGE_ACTIVE_KEY_ID": settings.STORAGE_ACTIVE_KEY_ID,
+            "STORAGE_PATH_SECRET": settings.STORAGE_PATH_SECRET,
+            "MEDIA_PUBLIC_BASE": settings.MEDIA_PUBLIC_BASE,
+            "STORAGE_MAX_OBJECT_BYTES": str(settings.MAX_IMAGE_BYTES),
+            "STORAGE_CACHE_BYTES": str(settings.STORAGE_CACHE_BYTES),
+        }
+        gh_settings = GitHubStorageSettings.from_env(gh_env)
+        legacy_fallback = _build_supabase_storage()
+        log.info(
+            "Using Encrypted GitHub Object Storage (repo=%s, branch=%s, public_base=%s)",
+            gh_settings.repo,
+            gh_settings.branch,
+            gh_settings.public_base,
+        )
+        return GitHubStorage(
+            gh_settings,
+            public_base_origin=settings.PUBLIC_BASE_URL,
+            fallback=legacy_fallback,
+        )
+    if settings.S3_BUCKET:
+        return S3Storage()
+    sb = _build_supabase_storage()
+    if sb is not None:
+        log.info("Using Supabase persistent media storage")
+        return sb
     log.warning("S3_BUCKET not set - using LOCAL disk storage (development only)")
     return LocalStorage(settings.LOCAL_UPLOAD_DIR, settings.PUBLIC_BASE_URL)
 
